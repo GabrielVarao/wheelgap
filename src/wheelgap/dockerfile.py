@@ -4427,11 +4427,15 @@ def _env_pairs(
     else the global ARG's value when the name is declared before the first FROM.
     https://github.com/moby/buildkit/blob/dd75b4955087a5a2d52188d6ce25b509b323280e/frontend/dockerfile/parser/line_parsers.go
     """
-    if "\\" in args or args.startswith("--") or not args:
+    if args.startswith("--") or not args:
+        return None
+    if "\\" in args and (
+        keyword != "ENV" or any(c in args for c in "\"'$") or re.search(r"\\[^ \t]", args) or args.endswith("\\")
+    ):
         return None
     try:
         words = _ShellLexer(args, raw_quotes=False, raw_escapes=False).words()
-        raw = _ShellLexer(args, raw_quotes=True, raw_escapes=False).words()
+        raw = _ShellLexer(args, raw_quotes=True, raw_escapes=True).words()
     except (_LexError, RecursionError):
         return None
     if not words or len(words) != len(raw):
@@ -4443,10 +4447,13 @@ def _env_pairs(
     name_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*", re.ASCII)
     pairs: list[tuple[str, str | None, bool]] = []
     if keyword == "ENV" and "=" not in words[0]:
-        legacy = re.split(r"[ \t]+", args, maxsplit=1)  # reWhitespace.Split(rest, 2)
-        if len(legacy) < 2 or not name_re.fullmatch(legacy[0]) or any(c in legacy[1] for c in "\"'"):
+        legacy = re.split(r"[ \t]+", args, maxsplit=1)
+        if len(legacy) < 2 or not name_re.fullmatch(legacy[0]):
             return None
-        return [(legacy[0], literal(legacy[1].strip(), legacy[1]), False)]
+        expanded = _expand_word(legacy[1].strip(), {})
+        if expanded is None:
+            return None
+        return [(legacy[0], literal(expanded[0], legacy[1]), False)]
     for word, written in zip(words, raw, strict=True):
         name, equals, value = word.partition("=")
         if not name_re.fullmatch(name) or not written.startswith(name) or (keyword == "ENV" and not equals):
@@ -4462,6 +4469,29 @@ def _env_pairs(
         else:
             pairs.append((name, None, True))
     return pairs
+
+
+def _env_written_names(keyword: str, args: str) -> set[str] | None:
+    """Names an ENV or ARG may set, even when its values cannot be read."""
+    if not args or args.startswith("--"):
+        return None
+    name_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]*", re.ASCII)
+    first = re.split(r"[ \t]+", args, maxsplit=1)
+    if keyword == "ENV" and len(first) == 2 and name_re.fullmatch(first[0]):
+        return {first[0]}
+    if "$" in args or "<" in args or args.endswith("\\"):
+        return None
+    try:
+        words = _ShellLexer(args, raw_quotes=True, raw_escapes=True).words()
+    except (_LexError, RecursionError):
+        return None
+    names: set[str] = set()
+    for word in words:
+        name, equals, _ = word.partition("=")
+        if not name_re.fullmatch(name) or (keyword == "ENV" and not equals):
+            return None
+        names.add(name)
+    return names or None
 
 
 def _key_has_variable(keyword: str, args: str) -> bool:
@@ -5647,10 +5677,17 @@ def _dockerfile_requirements(
             assumed_before = tuple(dict(world) for world in assumed)
             pairs = _env_pairs(keyword, args, build_args or {}, global_defaults)
             if pairs is None:
-                # Not split into names with certainty: any name may have changed, and a setting may be among them.
-                env.clear()
-                for world in assumed:
-                    world.clear()
+                # Forget only the names the instruction may have changed.
+                names = _env_written_names(keyword, args)
+                if names is None:
+                    env.clear()
+                    for world in assumed:
+                        world.clear()
+                else:
+                    for name in names:
+                        env.pop(name, None)
+                        for world in assumed:
+                            world.pop(name, None)
                 if re.search(r"(?<![A-Za-z0-9_])(?:PIP|UV)_", args):
                     run_error = f"line {number}: an {keyword} setting PIP_ or UV_ variables changes what pip installs"
                 elif _key_has_variable(keyword, args):
@@ -5671,6 +5708,9 @@ def _dockerfile_requirements(
                     )
                 continue
             for name, value, unset in pairs:
+                if keyword == "ARG":
+                    before = dict(env)
+                    assumed_before = tuple(dict(world) for world in assumed)
                 arg_values.pop(name, None)
                 if keyword == "ARG" and value is not None:
                     arg_values[name] = name in (build_args or {})
@@ -5713,12 +5753,8 @@ def _dockerfile_requirements(
                 else:
                     env[name] = value
                 # A value written with a variable (`ENV UV_NO_CACHE=$MODE`, `ARG M2=${MODE}`), as each reading of
-                # `assumed` expands it. An ARG's legacy-looking `ARG A B=…` form isn't split here.
-                written = (
-                    _written_value(args, name, keyword)
-                    if own_value is None and (keyword == "ENV" or "=" in args.split(None, 1)[0])
-                    else None
-                )
+                # `assumed` expands it.
+                written = _written_value(args, name, keyword) if own_value is None else None
                 if written is not None:
                     for world, world_before in zip(assumed, assumed_before, strict=True):
                         if (res := _expand_word(written, {**world_before, **before})) is not None and not res[1]:
@@ -5810,7 +5846,6 @@ def _dockerfile_requirements(
                     seen = own_value
                     if (
                         seen is None
-                        and (keyword == "ENV" or "=" in args.split(None, 1)[0])
                         and (written := _written_value(args, name, keyword)) is not None
                         and (res := _expand_word(written, before)) is not None
                         and not res[1]

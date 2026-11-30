@@ -6021,6 +6021,23 @@ def test_dockerfile_requirements_reads_pip_installs_whatever_the_uv_settings(tmp
         (f"ARG LM=$OTHER\nENV UV_LINK_MODE=$LM\nRUN {_UV_PIP}\n", ":6: ENV UV_LINK_MODE"),
         (f"ARG UV_LINK_MODE=$MODE\nRUN {_UV_PIP}\n", ":5: ARG UV_LINK_MODE"),
         (f"ARG MODE=copy\nARG UV_LINK_MODE=$MODE\nRUN {_UV_PIP}\n", None),
+        # Unrelated ENV instructions must preserve previously declared ARG values.
+        (f'ARG MODE=copy\nENV TZ "UTC"\nENV UV_LINK_MODE=$MODE\nRUN {_UV_PIP}\n', None),
+        (f"ARG MODE=copy\nENV MSG=hello\\ world\nENV UV_LINK_MODE=$MODE\nRUN {_UV_PIP}\n", None),
+        (f'ARG MODE=copy\nENV MODE "bogus"\nENV UV_LINK_MODE=$MODE\nRUN {_UV_PIP}\n', "ENV UV_LINK_MODE"),
+        (
+            f"ARG MODE=copy\nENV MSG=hello\\ world MODE=bogus\nENV UV_LINK_MODE=$MODE\nRUN {_UV_PIP}\n",
+            "ENV UV_LINK_MODE",
+        ),
+        (f"ARG MODE=copy\nARG A UV_LINK_MODE=$MODE\nRUN {_UV_PIP}\n", None),
+        (f'ENV MODE "copy"\nENV UV_LINK_MODE=$MODE\nRUN {_UV_PIP}\n', None),
+        (f"ARG MODE=copy\nENV MSG=hello\\!world\nENV UV_LINK_MODE=$MODE\nRUN {_UV_PIP}\n", None),
+        (f"ARG MODE=copy\nARG MSG=hello\\ world\nENV UV_LINK_MODE=$MODE\nRUN {_UV_PIP}\n", None),
+        (f"ARG MODE=copy\nENV MODE=bo\\gus\nENV UV_LINK_MODE=$MODE\nRUN {_UV_PIP}\n", "ENV UV_LINK_MODE"),
+        (f"ARG MODE=copy\nARG A MODE=bogus UV_LINK_MODE=$MODE\nRUN {_UV_PIP}\n", "ARG UV_LINK_MODE"),
+        # Arithmetic assignments remain conservatively refused (#884).
+        (f"RUN : $((UV_LINK_MODE=1)); {_UV_PIP}\n", "UV_LINK_MODE.*uv may refuse"),
+        (f"RUN export UV_NO_CACHE; : $((UV_NO_CACHE=1)); {_UV_PIP}\n", "UV_NO_CACHE.*uv may refuse"),
         # A prefix before a special builtin stays set only in a POSIX shell: not in bash, or after `command`.
         (f"ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy : && {_UV_PIP}\n", None),
         (f"{_BASH}ENV UV_LINK_MODE=bogus\nRUN UV_LINK_MODE=copy : && {_UV_PIP}\n", ":6: ENV UV_LINK_MODE=bogus is not"),
