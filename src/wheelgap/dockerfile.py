@@ -4420,7 +4420,7 @@ def _env_pairs(
 ) -> list[tuple[str, str | None, bool]] | None:
     """(name, value, unset) for each variable an ENV or ARG instruction sets: the value if it is a literal wheelgap
     can read, else None; `unset` for an ARG that gets no value at all. None if the instruction isn't one wheelgap
-    splits with certainty (an escape, a quote in a name, `ENV --flag`).
+    splits with certainty (an escape other than `\\ ` in an unquoted ENV, a quote in a name, `ENV --flag`).
 
     ENV follows parseNameVal in parser/line_parsers.go: `ENV NAME value...` when the first word has no `=`, else
     `NAME=value` words. ARG follows dispatchArg in dockerfile2llb/convert.go: a --build-arg value, else the default,
@@ -4515,7 +4515,8 @@ def _written_value(args: str, name: str, keyword: str = "ENV") -> str | None:
         return None
     if keyword == "ENV" and words and "=" not in words[0]:
         return " ".join(words[1:]) if words[0] == name and len(words) > 1 else None
-    return next((word.partition("=")[2] for word in words if word.partition("=")[0] == name), None)
+    values = [word.partition("=")[2] for word in words if word.partition("=")[0] == name]
+    return values[0] if len(values) == 1 else None  # named twice (`ARG A=$X A=$Y`): which one wheelgap can't tell
 
 
 def _not_newest(text: str) -> bool:
@@ -5698,7 +5699,7 @@ def _dockerfile_requirements(
                         "PIP_ and UV_ settings too, and change what pip or uv installs"
                     )
                 if "PATH" in args:
-                    # `ENV PATH "$PATH:/root/go/bin"`: the legacy form with quotes, still split as written.
+                    # An ENV or ARG wheelgap can't split that may set PATH: read its value as written if it can.
                     written = _written_value(args, "PATH") if keyword == "ENV" else None
                     expanded_path = _expand_word(written, before) if written is not None else None
                     reader.path = (
