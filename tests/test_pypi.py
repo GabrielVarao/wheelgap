@@ -15,6 +15,122 @@ from wheelgap.pyodide import PyodideLockError, load_pyodide_lock
 from wheelgap.sources import Package, SourceError, load_inputs
 
 
+@pytest.mark.parametrize("simple", [False, True])
+@pytest.mark.parametrize(
+    "candidate,spec,metadata,reason,expected",
+    [
+        (
+            "2.0",
+            ">=1",
+            {"requires_python": ">=3.8,<3.12"},
+            "Requires-Python upper bound",
+            None,
+        ),
+        (
+            "2.0rc1",
+            ">=1,<=2.0rc1",
+            {},
+            "matching pre-release",
+            None,
+        ),
+        (
+            "2.0rc1",
+            ">=1",
+            {},
+            "matching pre-release",
+            None,
+        ),
+        (
+            "2.0",
+            ">=1",
+            {"requires_python": ">=3.8,!=3.12.*"},
+            "unsupported Requires-Python specifier",
+            None,
+        ),
+        (
+            "2.0",
+            ">=1",
+            {"requires_python": "invalid"},
+            "invalid Requires-Python metadata",
+            None,
+        ),
+        (
+            "2.0",
+            ">=1",
+            {"requires_python": ">=3.8"},
+            None,
+            "2.0",
+        ),
+        (
+            "2.0",
+            ">=1",
+            {"requires_python": ">=3.14"},
+            None,
+            "1.0",
+        ),
+        (
+            "3.0rc1",
+            ">=1,<2",
+            {},
+            None,
+            "1.0",
+        ),
+        (
+            "3.0",
+            ">=1,<2",
+            {"requires_python": "<3.12"},
+            None,
+            "1.0",
+        ),
+        (
+            "2.0",
+            ">=1",
+            {"requires_python": "<3.12", "yanked": True},
+            None,
+            "1.0",
+        ),
+        (
+            "2.0rc1",
+            ">=1",
+            {"yanked": True},
+            None,
+            "1.0",
+        ),
+    ],
+)
+def test_uv_range_metadata(fake_pypi, fake_simple, monkeypatch, simple, candidate, spec, metadata, reason, expected):
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "uvrange",
+        {
+            "1.0": ["uvrange-1.0-py3-none-any.whl"],
+            candidate: [
+                {
+                    "filename": f"uvrange-{candidate}-py3-none-any.whl",
+                    **metadata,
+                }
+            ],
+        },
+    )
+    pip_pkg = Package("uvrange", None, spec=spec)
+    uv_pkg = Package("uvrange", None, spec=spec, uv_resolution=True)
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+
+    pypi.fill_all([pip_pkg, uv_pkg], python="3.13", **options)
+
+    assert pip_pkg.error is None
+    if reason is not None:
+        assert uv_pkg.error is not None
+        assert f"uv pip install: uvrange{spec}:" in uv_pkg.error
+        assert reason in uv_pkg.error
+        assert uv_pkg.version is None
+        assert uv_pkg.files is None
+    else:
+        assert uv_pkg.error is None
+        assert uv_pkg.version == pip_pkg.version == expected
+        assert uv_pkg.files == pip_pkg.files
+
+
 @pytest.mark.parametrize("python,expected", [("3.9", "1.0"), ("3.13", "2.0"), (None, "2.0")])
 def test_range_requires_python(fake_pypi, python, expected):
     pkg = pypi.fill(Package("pythonranged", None, spec=">=1,<3"), python=python)

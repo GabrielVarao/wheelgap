@@ -887,6 +887,12 @@ def _fill_simple_data(pkg: Package, data: dict, python: str | None) -> Package:
             }
             return pkg
 
+        if pkg.uv_resolution:
+            refusal = _uv_range_refusal(pkg, grouped, "requires-python")
+            if refusal is not None:
+                pkg.error = refusal
+                return pkg
+
         # A range, or no pin: the newest matching release that isn't fully yanked. As in fill(), a range only
         # counts files whose Requires-Python admits `python`.
         def usable(e: dict) -> bool:
@@ -934,6 +940,60 @@ def _supports_python(entry: dict, python: str | None, key: str = "requires_pytho
         return SpecifierSet(requires).contains(f"{python}.99")
     except InvalidSpecifier:
         return True
+
+
+def _uv_range_refusal(pkg: Package, releases: object, python_key: str) -> str | None:
+    """Refuse ranges where uv's release selection may differ from pip's."""
+    prefix = f"uv pip install: {pkg.name}{pkg.spec or ''}: "
+
+    if not isinstance(releases, dict):
+        return prefix + "cannot check the range without a complete release list"
+
+    constraint = SpecifierSet(pkg.spec or "")
+    for text, entries in releases.items():
+        try:
+            version = Version(str(text))
+        except InvalidVersion:
+            continue
+
+        if not constraint.contains(version, prereleases=True):
+            continue
+
+        try:
+            live = [entry for entry in _files(entries) if not _is_yanked(entry)]
+        except ValueError:
+            return prefix + "incomplete release metadata"
+
+        if not live:
+            continue
+
+        if version.is_prerelease:
+            return prefix + "a matching pre-release may change uv's release selection"
+
+        for entry in live:
+            requires = entry.get(python_key)
+            if requires is None:
+                continue
+            if not isinstance(requires, str):
+                return prefix + "invalid Requires-Python metadata"
+
+            try:
+                python_spec = SpecifierSet(requires)
+            except InvalidSpecifier:
+                return prefix + "invalid Requires-Python metadata"
+
+            for clause in python_spec:
+                if clause.operator in {"<", "<=", "==", "~="}:
+                    return prefix + "a matching release has a Requires-Python upper bound"
+
+                if clause.operator not in {">", ">="}:
+                    return prefix + "unsupported Requires-Python specifier"
+
+                bound = Version(clause.version)
+                if bound.is_prerelease or bound.is_postrelease or bound.local is not None or bound.epoch:
+                    return prefix + "unsupported Requires-Python lower bound"
+
+    return None
 
 
 def _newest_matching(
@@ -1187,6 +1247,12 @@ def _fill_json_data(pkg: Package, data: dict, python: str | None, base: str) -> 
                 pkg.project_urls = {"Homepage": info["home_page"]}
             if isinstance(info.get("home_page"), str):
                 pkg.home_page = info["home_page"]
+
+        if not pinned and pkg.uv_resolution:
+            refusal = _uv_range_refusal(pkg, data.get("releases"), "requires_python")
+            if refusal is not None:
+                pkg.error = refusal
+                return pkg
         if not pinned and (pkg.spec or pkg.exclude_newer or pkg.hashes or pkg.prereleases is not None):
             # A range (numpy>=1.26,<2): check the release an installer would pick, not the latest. So for a bare name
             # under --pre or --only-final, which change which release that is.
