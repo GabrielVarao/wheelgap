@@ -131,6 +131,38 @@ def test_uv_range_metadata(fake_pypi, fake_simple, monkeypatch, simple, candidat
         assert uv_pkg.files == pip_pkg.files
 
 
+@pytest.mark.parametrize("simple", [False, True])
+def test_uv_bare_name_resolves_per_python(fake_pypi, fake_simple, simple):
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+
+    pip_pkg = Package("pythonranged", None)
+    uv_pkg = Package("pythonranged", None, uv_resolution=True)
+    uv_multi = Package("pythonranged", None, uv_resolution=True)
+
+    pypi.fill_all([pip_pkg, uv_pkg], python="3.9", **options)
+    pypi.fill_all([uv_multi], pythons=("3.9", "3.13"), **options)
+
+    assert pip_pkg.error is None
+    assert pip_pkg.version == "2.0"
+
+    assert uv_pkg.error is None
+    assert uv_pkg.version == "1.0"
+    assert uv_pkg.files == ["pythonranged-1.0-py3-none-any.whl"]
+
+    assert set(uv_multi.resolutions) == {"3.9", "3.13"}
+
+    older = uv_multi.resolutions["3.9"]
+    newer = uv_multi.resolutions["3.13"]
+
+    assert older.error is None
+    assert older.version == "1.0"
+    assert older.files == ["pythonranged-1.0-py3-none-any.whl"]
+
+    assert newer.error is None
+    assert newer.version == "2.0"
+    assert newer.files == ["pythonranged-2.0-py3-none-any.whl"]
+
+
 @pytest.mark.parametrize("python,expected", [("3.9", "1.0"), ("3.13", "2.0"), (None, "2.0")])
 def test_range_requires_python(fake_pypi, python, expected):
     pkg = pypi.fill(Package("pythonranged", None, spec=">=1,<3"), python=python)

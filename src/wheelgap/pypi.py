@@ -896,7 +896,7 @@ def _fill_simple_data(pkg: Package, data: dict, python: str | None) -> Package:
         # A range, or no pin: the newest matching release that isn't fully yanked. As in fill(), a range only
         # counts files whose Requires-Python admits `python`.
         def usable(e: dict) -> bool:
-            ranged = pkg.spec or pkg.prereleases is not None  # picked from the releases, as a range is
+            ranged = pkg.uv_resolution or pkg.spec or pkg.prereleases is not None
             return not _is_yanked(e) and (not ranged or _supports_python(e, python, "requires-python"))
 
         live = {v: kept for v, es in grouped.items() if (kept := [e for e in es if usable(e)])}
@@ -1070,9 +1070,13 @@ def _resolve_pythons(
 ) -> Package:
     """Share one index response, never files, between per-Python resolutions."""
     versions = tuple(dict.fromkeys(pythons))
-    if (bool(pkg.version) or bool(pkg.spec) or pkg.exclude_newer is not None or pkg.prereleases is not None) and len(
-        versions
-    ) > 1:
+    if (
+        pkg.uv_resolution
+        or bool(pkg.version)
+        or bool(pkg.spec)
+        or pkg.exclude_newer is not None
+        or pkg.prereleases is not None
+    ) and len(versions) > 1:
         for py in versions:
             resolved = resolve(replace(pkg, resolutions={}), py)
             # Equal versions can still have different eligible files. Coalesce only identical answers.
@@ -1253,7 +1257,9 @@ def _fill_json_data(pkg: Package, data: dict, python: str | None, base: str) -> 
             if refusal is not None:
                 pkg.error = refusal
                 return pkg
-        if not pinned and (pkg.spec or pkg.exclude_newer or pkg.hashes or pkg.prereleases is not None):
+        if not pinned and (
+            pkg.uv_resolution or pkg.spec or pkg.exclude_newer or pkg.hashes or pkg.prereleases is not None
+        ):
             # A range (numpy>=1.26,<2): check the release an installer would pick, not the latest. So for a bare name
             # under --pre or --only-final, which change which release that is.
             found = _newest_matching(data, pkg.spec or "", python, pkg.exclude_newer, pkg.hashes, pkg.prereleases)
