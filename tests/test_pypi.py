@@ -163,6 +163,66 @@ def test_uv_bare_name_resolves_per_python(fake_pypi, fake_simple, simple):
     assert newer.files == ["pythonranged-2.0-py3-none-any.whl"]
 
 
+def test_uv_range_requires_complete_release_list(monkeypatch):
+    data = {
+        "info": {"version": "2.0"},
+        "urls": [{"filename": "uvincomplete-2.0-py3-none-any.whl"}],
+    }
+
+    def fetch_json(*args, **kwargs):
+        return data
+
+    monkeypatch.setattr(pypi, "fetch_json", fetch_json)
+
+    pip_pkg = Package("uvincomplete", None, spec=">=1")
+    uv_pkg = Package("uvincomplete", None, spec=">=1", uv_resolution=True)
+
+    pypi.fill_all([pip_pkg, uv_pkg], python="3.13")
+
+    assert pip_pkg.error is None
+    assert pip_pkg.version == "2.0"
+
+    assert uv_pkg.error == ("uv pip install: uvincomplete>=1: cannot check the range without a complete release list")
+    assert uv_pkg.version is None
+    assert uv_pkg.files is None
+
+
+@pytest.mark.parametrize(
+    "entries,reason",
+    [
+        (None, "incomplete release metadata"),
+        ([{}], "incomplete release metadata"),
+        (
+            [
+                {
+                    "filename": "uvinvalid-2.0-py3-none-any.whl",
+                    "requires_python": 313,
+                }
+            ],
+            "invalid Requires-Python metadata",
+        ),
+        (
+            [
+                {
+                    "filename": "uvinvalid-2.0-py3-none-any.whl",
+                    "requires_python": ">=3.13rc1",
+                }
+            ],
+            "unsupported Requires-Python lower bound",
+        ),
+    ],
+)
+def test_uv_range_refuses_unsupported_metadata(entries, reason):
+    pkg = Package("uvinvalid", None, spec=">=1", uv_resolution=True)
+
+    releases = {
+        "1.0": [{"filename": "uvinvalid-1.0-py3-none-any.whl"}],
+        "2.0": entries,
+    }
+
+    assert pypi._uv_range_refusal(pkg, releases, "requires_python") == (f"uv pip install: uvinvalid>=1: {reason}")
+
+
 @pytest.mark.parametrize("python,expected", [("3.9", "1.0"), ("3.13", "2.0"), (None, "2.0")])
 def test_range_requires_python(fake_pypi, python, expected):
     pkg = pypi.fill(Package("pythonranged", None, spec=">=1,<3"), python=python)

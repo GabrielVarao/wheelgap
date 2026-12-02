@@ -6486,6 +6486,47 @@ def test_dockerfile_requirements_stops_on_install_lines_it_cant_read_as_names(tm
     assert "secret" not in str(excinfo.value)
 
 
+def test_cli_dockerfile_inputs_propagates_uv_resolution_mode(tmp_path, capsys, fake_pypi, monkeypatch):
+    from wheelgap import cli
+
+    path = _context(
+        tmp_path,
+        "FROM python:3.13\n"
+        "WORKDIR /app\n"
+        "COPY pip-requirements.txt uv-requirements.txt ./\n"
+        "RUN pip install -r pip-requirements.txt\n"
+        "RUN uv pip install --system -r uv-requirements.txt\n"
+        "RUN pip install ranged==2.0\n"
+        "RUN uv pip install --system pythonranged==2.0\n",
+        ["pip-requirements.txt", "uv-requirements.txt"],
+    )
+
+    (tmp_path / "pip-requirements.txt").write_text("purewheel==3.1\n", encoding="utf-8")
+    (tmp_path / "uv-requirements.txt").write_text("unpinned==4.2\n", encoding="utf-8")
+
+    observed = {}
+    real_fill_all = cli.fill_all
+
+    def capture_modes(packages, **kwargs):
+        observed.update({package.name: package.uv_resolution for package in packages})
+        return real_fill_all(packages, **kwargs)
+
+    monkeypatch.setattr(cli, "fill_all", capture_modes)
+
+    assert main(["--dockerfile", str(path), "--dockerfile-inputs", "--json"]) == 0
+
+    assert observed == {
+        "purewheel": False,
+        "unpinned": True,
+        "ranged": False,
+        "pythonranged": True,
+    }
+
+    data = json.loads(capsys.readouterr().out)
+    assert len(data["packages"]) == 4
+    assert all(package["error"] is None for package in data["packages"])
+
+
 def test_cli_dockerfile_inputs_checks_the_names_an_install_line_names(tmp_path, capsys, fake_pypi):
     path = _context(
         tmp_path,
