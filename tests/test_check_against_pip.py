@@ -698,3 +698,103 @@ def test_main_uv_needs_a_default_cpython(monkeypatch, capsys):
     assert e.value.code == 2
     assert "default (GIL) build of CPython" in capsys.readouterr().err
     assert not calls
+
+
+@pytest.mark.parametrize(
+    "requirement,stdout,expected",
+    [
+        ("requests>=2.31,<=2.32.1", "requests==2.31.0\n", "2.31.0"),
+        ("sktime>=0.1,<0.21", "sktime==0.20.1\n", "0.20.1"),
+        ("Django>=4.2,<=5.0rc1", "django==4.2.30\n", "4.2.30"),
+        ("torch>=2.2.2,<=2.3.0", "torch==2.2.2\n", "2.2.2"),
+        ("demo>=2.0a1,<2.1", "demo==2.0rc1\n", "2.0rc1"),
+    ],
+)
+def test_classify_uv_range_selected_version(requirement, stdout, expected):
+    answer = script.classify_uv_range(
+        requirement,
+        0,
+        stdout,
+        "Resolved 1 package\n",
+    )
+
+    assert answer.error is None
+    assert answer.wheel == "wheel"
+    assert answer.version == expected
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        "",
+        "another-package==2.0\n",
+        "requests==1.0\n",
+        "requests>=2.31\n",
+        "requests==2.*\n",
+        "requests==invalid\n",
+        "requests==2.31.0\nanother-package==1.0\n",
+    ],
+)
+def test_classify_uv_range_rejects_unexpected_output(stdout):
+    answer = script.classify_uv_range(
+        "requests>=2.31,<=2.32.1",
+        0,
+        stdout,
+        "",
+    )
+
+    assert answer.error is not None
+    assert answer.version is None
+    assert answer.wheel is None
+
+
+def test_classify_uv_range_does_not_accept_failed_resolution():
+    answer = script.classify_uv_range(
+        "requests>=2.31,<=2.32.1",
+        1,
+        "requests==2.31.0\n",
+        "error: resolution failed\n",
+    )
+
+    assert answer.error is not None
+    assert answer.version is None
+    assert answer.wheel is None
+
+
+def test_run_uv_range_compiles_the_original_requirement(monkeypatch):
+    monkeypatch.setenv("UV_INDEX", "https://example.invalid/simple")
+    calls = _fake_run(monkeypatch, stdout="requests==2.31.0\n")
+    target = _target("linux-x86_64", python="3.11")
+
+    answer = script.run_uv_range(
+        "requests>=2.31,<=2.32.1",
+        target,
+        "x86_64-manylinux_2_36",
+    )
+
+    assert answer.error is None
+    assert answer.version == "2.31.0"
+    assert answer.wheel == "wheel"
+
+    assert len(calls) == 1
+    cmd, kwargs = calls[0]
+
+    assert kwargs["input"] == "requests>=2.31,<=2.32.1\n"
+    assert "UV_INDEX" not in kwargs["env"]
+    assert kwargs["env"]["UV_NO_WRAP"] == "1"
+    assert cmd[cmd.index("--python") + 1] == sys.executable
+    assert cmd[cmd.index("--python-version") + 1] == "3.11"
+
+
+def test_run_uv_range_timeout(monkeypatch):
+    _fake_run(monkeypatch, timeout=True)
+
+    answer = script.run_uv_range(
+        "requests>=2.31",
+        _target("linux-x86_64"),
+        "x86_64-manylinux_2_36",
+    )
+
+    assert answer.error == f"uv timed out after {script.UV_TIMEOUT} s"
+    assert answer.version is None
+    assert answer.wheel is None

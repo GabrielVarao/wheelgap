@@ -71,6 +71,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
+from packaging.requirements import InvalidRequirement, Requirement
+from packaging.version import InvalidVersion, Version
+
 from wheelgap import Result, __version__, check_packages, make_targets
 from wheelgap.check import Status
 from wheelgap.targets import DEFAULT_GLIBC, PLATFORMS, Target
@@ -163,6 +166,7 @@ class InstallerAnswer:
     wheel: str | None = None  # filename, or "wheel" if the installer only confirms availability
     error: str | None = None
     yanked: bool = False  # uv reports a yanked selection without naming its wheel
+    version: str | None = None  # uv reports the version it resolved, pip doesn't
 
     @property
     def text(self) -> str:
@@ -290,6 +294,41 @@ def classify_uv(pin: str, returncode: int, stdout: str, stderr: str) -> Installe
     return InstallerAnswer(error=f"uv: {detail}" + (f" ({because})" if because else ""))
 
 
+def classify_uv_range(requirement: str, returncode: int, stdout: str, stderr: str) -> InstallerAnswer:
+    """Read the exact version selected by uv for a single requirement."""
+    if returncode != 0:
+        detail = next(
+            (line for line in stderr.splitlines() if line.startswith("error:")),
+            f"resolution failed (exit {returncode})",
+        )
+        return InstallerAnswer(error=f"uv: {detail}")
+
+    try:
+        requested = Requirement(requirement)
+        selected = Requirement(stdout.strip())
+        clauses = list(selected.specifier)
+
+        if (
+            _key(selected.name) != _key(requested.name)
+            or selected.url is not None
+            or selected.marker is not None
+            or selected.extras
+            or len(clauses) != 1
+            or clauses[0].operator != "=="
+        ):
+            return InstallerAnswer(error="uv: unexpected range resolution output")
+
+        version = Version(clauses[0].version)
+
+        if not requested.specifier.contains(version, prereleases=True):
+            return InstallerAnswer(error="uv: selected version outside the requested range")
+
+    except (InvalidRequirement, InvalidVersion):
+        return InstallerAnswer(error="uv: invalid range resolution output")
+
+    return InstallerAnswer(wheel="wheel", version=str(version))
+
+
 def default_cpython() -> bool:
     """Whether this interpreter is a default (GIL) build of CPython. uv is run with it (run_uv), and uv's tags take
     their implementation and free-threaded ABI from the interpreter, not from --python-version: on a free-threaded
@@ -297,7 +336,12 @@ def default_cpython() -> bool:
     return sys.implementation.name == "cpython" and not sysconfig.get_config_var("Py_GIL_DISABLED")
 
 
-def run_uv(name: str, version: str, target: Target, platform: str) -> InstallerAnswer:
+def _run_uv_requirement(
+    requirement: str,
+    target: Target,
+    platform: str,
+    classify_answer: Callable[[str, int, str, str], InstallerAnswer],
+) -> InstallerAnswer:
     # No UV_* settings, and no COLUMNS: uv wraps its diagnostics to it, and classify_uv() reads whole lines.
     env = {
         key: value
@@ -307,16 +351,31 @@ def run_uv(name: str, version: str, target: Target, platform: str) -> InstallerA
     env["UV_NO_WRAP"] = "1"
     if target.platform.startswith("macos-"):
         env["MACOSX_DEPLOYMENT_TARGET"] = uv_deployment_target(target)
-    pin = f"{_key(name)}=={version}"
     # This interpreter, which main() has checked with default_cpython(), not whichever one uv finds.
     cmd = [*uv_command(target, platform), "--python", sys.executable]
     try:
-        proc = subprocess.run(cmd, input=pin + "\n", capture_output=True, text=True, timeout=UV_TIMEOUT, env=env)
+        proc = subprocess.run(
+            cmd,
+            input=requirement + "\n",
+            capture_output=True,
+            text=True,
+            timeout=UV_TIMEOUT,
+            env=env,
+        )
     except subprocess.TimeoutExpired:
         return InstallerAnswer(error=f"uv timed out after {UV_TIMEOUT} s")
     except OSError as exc:
         return InstallerAnswer(error=f"uv: {exc}")
-    return classify_uv(pin, proc.returncode, proc.stdout, proc.stderr)
+    return classify_answer(requirement, proc.returncode, proc.stdout, proc.stderr)
+
+
+def run_uv(name: str, version: str, target: Target, platform: str) -> InstallerAnswer:
+    pin = f"{_key(name)}=={version}"
+    return _run_uv_requirement(pin, target, platform, classify_uv)
+
+
+def run_uv_range(requirement: str, target: Target, platform: str) -> InstallerAnswer:
+    return _run_uv_requirement(requirement, target, platform, classify_uv_range)
 
 
 @dataclass(frozen=True)

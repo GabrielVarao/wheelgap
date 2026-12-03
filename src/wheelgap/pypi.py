@@ -45,7 +45,7 @@ from packaging.version import InvalidVersion, Version
 from . import __version__, cache
 from ._download_pool import DownloadPool
 from .cutoff import UploadTimeError, before_cutoff, describe
-from .sources import Package, SourceError
+from .sources import Package, SourceError, uv_ignores_python_rejection
 
 DEFAULT_INDEX = "https://pypi.org/pypi"
 _clock = time.monotonic  # deadlines are _clock() values; tests replace it
@@ -888,7 +888,7 @@ def _fill_simple_data(pkg: Package, data: dict, python: str | None) -> Package:
             return pkg
 
         if pkg.uv_resolution:
-            refusal = _uv_range_refusal(pkg, grouped, "requires-python")
+            refusal = _uv_range_refusal(pkg, grouped, "requires-python", python)
             if refusal is not None:
                 pkg.error = refusal
                 return pkg
@@ -942,14 +942,39 @@ def _supports_python(entry: dict, python: str | None, key: str = "requires_pytho
         return True
 
 
-def _uv_range_refusal(pkg: Package, releases: object, python_key: str) -> str | None:
-    """Refuse ranges where uv's release selection may differ from pip's."""
+def _uv_range_refusal(
+    pkg: Package,
+    releases: object,
+    python_key: str,
+    python: str | None = None,
+) -> str | None:
+    """Refuse uv ranges unless pip and uv agree on the selected release and files."""
     prefix = f"uv pip install: {pkg.name}{pkg.spec or ''}: "
+    # Hash restrictions can change which release the installer selects.
+    # Until uv's hash-constrained resolution is modeled, refuse the range
+    # rather than checking a potentially different release.
+    if pkg.hashes or pkg.other_hashes:
+        return prefix + "hash-constrained uv range resolution is unsupported: hashes may change the selected release"
 
     if not isinstance(releases, dict):
         return prefix + "cannot check the range without a complete release list"
 
     constraint = SpecifierSet(pkg.spec or "")
+
+    # An explicit pre-release constraint needs uv's separate pre-release
+    # selection policy, which this PR does not implement.
+    for clause in constraint:
+        try:
+            named = Version(clause.version.removesuffix(".*"))
+        except InvalidVersion:
+            return prefix + "unsupported version specifier"
+        if named.is_prerelease:
+            return prefix + "specifier explicitly names a pre-release"
+
+    pip_candidates: dict[Version, list[dict]] = {}
+    uv_candidates: dict[Version, list[dict]] = {}
+    matching_prerelease = False
+
     for text, entries in releases.items():
         try:
             version = Version(str(text))
@@ -967,31 +992,89 @@ def _uv_range_refusal(pkg: Package, releases: object, python_key: str) -> str | 
         if not live:
             continue
 
+        # An unselected pre-release does not invalidate a stable selection.
         if version.is_prerelease:
-            return prefix + "a matching pre-release may change uv's release selection"
+            matching_prerelease = True
+            continue
+
+        pip_files: list[dict] = []
+        uv_files: list[dict] = []
 
         for entry in live:
             requires = entry.get(python_key)
-            if requires is None:
-                continue
-            if not isinstance(requires, str):
-                return prefix + "invalid Requires-Python metadata"
 
-            try:
-                python_spec = SpecifierSet(requires)
-            except InvalidSpecifier:
-                return prefix + "invalid Requires-Python metadata"
+            if requires is not None:
+                if not isinstance(requires, str):
+                    return prefix + "invalid Requires-Python metadata"
 
-            for clause in python_spec:
-                if clause.operator in {"<", "<=", "==", "~="}:
-                    return prefix + "a matching release has a Requires-Python upper bound"
+                try:
+                    python_spec = SpecifierSet(requires)
+                    for clause in python_spec:
+                        bound = Version(clause.version.removesuffix(".*"))
+                        if clause.operator in {">", ">=", "==", "===", "~="}:
+                            if bound.is_prerelease or bound.is_postrelease or bound.local is not None or bound.epoch:
+                                return prefix + "unsupported Requires-Python lower bound"
+                except (InvalidSpecifier, InvalidVersion):
+                    return prefix + "invalid Requires-Python metadata"
 
-                if clause.operator not in {">", ">="}:
-                    return prefix + "unsupported Requires-Python specifier"
+            pip_accepts = _supports_python(entry, python, python_key)
+            uv_accepts = pip_accepts or (
+                python is not None and isinstance(requires, str) and uv_ignores_python_rejection(requires, python)
+            )
 
-                bound = Version(clause.version)
-                if bound.is_prerelease or bound.is_postrelease or bound.local is not None or bound.epoch:
-                    return prefix + "unsupported Requires-Python lower bound"
+            if pip_accepts:
+                pip_files.append(entry)
+            if uv_accepts:
+                uv_files.append(entry)
+
+        if pip_files:
+            pip_candidates.setdefault(version, []).extend(pip_files)
+        if uv_files:
+            uv_candidates.setdefault(version, []).extend(uv_files)
+
+    pip_selected = max(
+        constraint.filter(pip_candidates, prereleases=pkg.prereleases),
+        default=None,
+    )
+    uv_selected = max(
+        constraint.filter(uv_candidates, prereleases=pkg.prereleases),
+        default=None,
+    )
+
+    if pip_selected != uv_selected:
+        if uv_selected is not None:
+            pip_answer = (
+                f"pip would install {pip_selected}"
+                if pip_selected is not None
+                else "pip would find no matching release"
+            )
+            return (
+                prefix
+                + f"Requires-Python: uv would install {pkg.name} {uv_selected}, "
+                + f"whose Requires-Python leaves out {python}; {pip_answer}"
+            )
+        return prefix + (f"uv would find no matching release; pip would install {pip_selected}")
+
+    if uv_selected is None:
+        if matching_prerelease:
+            return prefix + "a pre-release may be selected; uv pre-release resolution is unsupported"
+        return None
+
+    # Missing metadata on a selected distribution prevents us from
+    # establishing whether the index response is complete
+    # Explicit None is permitted and represents no declared restriction.
+    if any(python_key not in entry for entry in uv_candidates[uv_selected]):
+        return prefix + f"missing Requires-Python metadata for selected release {uv_selected}"
+
+    pip_names = {entry["filename"] for entry in pip_candidates[uv_selected]}
+    uv_names = {entry["filename"] for entry in uv_candidates[uv_selected]}
+
+    if pip_names != uv_names:
+        return (
+            prefix
+            + f"Requires-Python: pip and uv select {uv_selected}, but "
+            + f"uv admits additional files for Python {python}"
+        )
 
     return None
 
@@ -1253,7 +1336,7 @@ def _fill_json_data(pkg: Package, data: dict, python: str | None, base: str) -> 
                 pkg.home_page = info["home_page"]
 
         if not pinned and pkg.uv_resolution:
-            refusal = _uv_range_refusal(pkg, data.get("releases"), "requires_python")
+            refusal = _uv_range_refusal(pkg, data.get("releases"), "requires_python", python)
             if refusal is not None:
                 pkg.error = refusal
                 return pkg

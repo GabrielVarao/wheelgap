@@ -9,10 +9,11 @@ from conftest import FAKE_INDEX
 
 import wheelgap
 from wheelgap import Status, cache, pypi
-from wheelgap.check import explain, explain_lines
+from wheelgap.check import check, explain, explain_lines
 from wheelgap.cli import main
 from wheelgap.pyodide import PyodideLockError, load_pyodide_lock
-from wheelgap.sources import Package, SourceError, load_inputs
+from wheelgap.sources import Package, Source, SourceError, load_inputs
+from wheelgap.targets import Target
 
 
 @pytest.mark.parametrize("simple", [False, True])
@@ -23,29 +24,29 @@ from wheelgap.sources import Package, SourceError, load_inputs
             "2.0",
             ">=1",
             {"requires_python": ">=3.8,<3.12"},
-            "Requires-Python upper bound",
+            "uv would install uvrange 2.0",
             None,
         ),
         (
             "2.0rc1",
             ">=1,<=2.0rc1",
             {},
-            "matching pre-release",
+            "specifier explicitly names a pre-release",
             None,
         ),
         (
             "2.0rc1",
             ">=1",
             {},
-            "matching pre-release",
             None,
+            "1.0",
         ),
         (
             "2.0",
             ">=1",
             {"requires_python": ">=3.8,!=3.12.*"},
-            "unsupported Requires-Python specifier",
             None,
+            "2.0",
         ),
         (
             "2.0",
@@ -103,7 +104,12 @@ def test_uv_range_metadata(fake_pypi, fake_simple, monkeypatch, simple, candidat
         FAKE_INDEX,
         "uvrange",
         {
-            "1.0": ["uvrange-1.0-py3-none-any.whl"],
+            "1.0": [
+                {
+                    "filename": "uvrange-1.0-py3-none-any.whl",
+                    "requires_python": None,
+                }
+            ],
             candidate: [
                 {
                     "filename": f"uvrange-{candidate}-py3-none-any.whl",
@@ -112,22 +118,159 @@ def test_uv_range_metadata(fake_pypi, fake_simple, monkeypatch, simple, candidat
             ],
         },
     )
+
     pip_pkg = Package("uvrange", None, spec=spec)
     uv_pkg = Package("uvrange", None, spec=spec, uv_resolution=True)
+
     options = {"simple_index": "https://private.example/simple"} if simple else {}
 
     pypi.fill_all([pip_pkg, uv_pkg], python="3.13", **options)
 
     assert pip_pkg.error is None
+
     if reason is not None:
         assert uv_pkg.error is not None
         assert f"uv pip install: uvrange{spec}:" in uv_pkg.error
         assert reason in uv_pkg.error
         assert uv_pkg.version is None
         assert uv_pkg.files is None
+
+        if reason == "uv would install uvrange 2.0":
+            assert "pip would install 1.0" in uv_pkg.error
+            assert "Requires-Python" in uv_pkg.error
+            assert "3.13" in uv_pkg.error
+
     else:
         assert uv_pkg.error is None
         assert uv_pkg.version == pip_pkg.version == expected
+        assert uv_pkg.files == pip_pkg.files
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_uv_range_refuses_missing_selected_python_metadata(fake_pypi, fake_simple, monkeypatch, simple):
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "uvmissing",
+        {
+            "1.0": [
+                {
+                    "filename": "uvmissing-1.0-py3-none-any.whl",
+                    "requires_python": ">=3.8",
+                }
+            ],
+            "2.0": [
+                {
+                    "filename": "uvmissing-2.0-py3-none-any.whl",
+                }
+            ],
+        },
+    )
+
+    pkg = Package(
+        "uvmissing",
+        None,
+        spec=">=1",
+        uv_resolution=True,
+    )
+
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+
+    pypi.fill_all([pkg], python="3.13", **options)
+
+    assert pkg.error is not None
+    assert "Requires-Python" in pkg.error
+    assert "missing" in pkg.error.lower()
+    assert pkg.version is None
+    assert pkg.files is None
+
+
+@pytest.mark.parametrize("simple", [False, True])
+@pytest.mark.parametrize(
+    "releases,expected_pip,expected_uv",
+    [
+        # Both installers accept the newest release despite its upper bound.
+        (
+            [
+                ("1.0", ">=3.8"),
+                ("2.0", ">=3.8,<3.15"),
+            ],
+            "2.0",
+            "2.0",
+        ),
+        # An older release's upper bound doesn't affect either selection.
+        (
+            [
+                ("1.0", ">=3.8,<3.12"),
+                ("2.0", ">=3.8"),
+            ],
+            "2.0",
+            "2.0",
+        ),
+        # pip skips the newest release, while uv ignores its upper bound.
+        (
+            [
+                ("1.0", ">=3.8"),
+                ("2.0", ">=3.8,<3.12"),
+            ],
+            "1.0",
+            None,
+        ),
+        # An available pre-release is harmless if both pick a stable release.
+        (
+            [
+                ("1.0", ">=3.8"),
+                ("2.0", ">=3.8"),
+                ("3.0rc1", ">=3.8"),
+            ],
+            "2.0",
+            "2.0",
+        ),
+    ],
+    ids=[
+        "compatible-upper-bound",
+        "older-upper-bound",
+        "different-python-selection",
+        "unselected-prerelease",
+    ],
+)
+def test_uv_range_compares_release_selections(
+    fake_pypi, fake_simple, monkeypatch, simple, releases, expected_pip, expected_uv
+):
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "uvcompare",
+        {
+            version: [
+                {
+                    "filename": f"uvcompare-{version}-py3-none-any.whl",
+                    "requires_python": requires,
+                }
+            ]
+            for version, requires in releases
+        },
+    )
+
+    pip_pkg = Package("uvcompare", None, spec=">=1")
+    uv_pkg = Package("uvcompare", None, spec=">=1", uv_resolution=True)
+
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+
+    pypi.fill_all([pip_pkg, uv_pkg], python="3.13", **options)
+
+    assert pip_pkg.error is None
+    assert pip_pkg.version == expected_pip
+
+    if expected_uv is None:
+        assert uv_pkg.error is not None
+        assert "Requires-Python" in uv_pkg.error
+        assert "uv would install uvcompare 2.0" in uv_pkg.error
+        assert "pip would install 1.0" in uv_pkg.error
+        assert "3.13" in uv_pkg.error
+        assert uv_pkg.version is None
+        assert uv_pkg.files is None
+    else:
+        assert uv_pkg.error is None
+        assert uv_pkg.version == expected_uv
         assert uv_pkg.files == pip_pkg.files
 
 
@@ -161,6 +304,325 @@ def test_uv_bare_name_resolves_per_python(fake_pypi, fake_simple, simple):
     assert newer.error is None
     assert newer.version == "2.0"
     assert newer.files == ["pythonranged-2.0-py3-none-any.whl"]
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_uv_range_refuses_uninstallable_selected_release(fake_pypi, fake_simple, monkeypatch, simple):
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "uvfiles",
+        {
+            "1.0": [
+                {
+                    "filename": "uvfiles-1.0-cp313-cp313-macosx_14_0_x86_64.whl",
+                    "requires_python": None,
+                }
+            ],
+            "2.0": [
+                {
+                    "filename": "uvfiles-2.0-cp313-cp313-manylinux_2_17_x86_64.whl",
+                    "requires_python": None,
+                }
+            ],
+        },
+    )
+
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+
+    uv_pkg = Package("uvfiles", None, spec=">=1", uv_resolution=True)
+    pip_pkg = Package("uvfiles", None, spec=">=1")
+
+    targets = [
+        Target(3, 13, False, "linux-x86_64"),
+        Target(3, 13, False, "macos-x86_64"),
+    ]
+
+    pypi.fill_all([uv_pkg, pip_pkg], python="3.13", **options)
+
+    assert uv_pkg.version == pip_pkg.version == "2.0"
+
+    uv_row, pip_row = check(
+        [
+            Source("uv", [uv_pkg]),
+            Source("pip", [pip_pkg]),
+        ],
+        targets,
+    )
+
+    # uv's selected release cannot be installed on macOS.
+    # Wheelgap must refuse rather than claim that uv installs 2.0.
+    assert uv_pkg.error is not None
+    assert "uv pip install" in uv_pkg.error
+    assert "2.0" in uv_pkg.error
+    assert "macos-x86_64" in uv_pkg.error
+    assert uv_row.results[targets[0]] is Status.UNKNOWN
+    assert uv_row.results[targets[1]] is Status.UNKNOWN
+
+    # The existing pip-side behavior is deliberately unchanged (#929).
+    assert pip_pkg.error is None
+    assert pip_row.results[targets[0]] is Status.WHEEL
+    assert pip_row.results[targets[1]] is Status.MISSING
+
+
+@pytest.mark.parametrize("simple", [False, True])
+@pytest.mark.parametrize("only_binary", [False, True])
+def test_uv_range_sdist_installability(fake_pypi, fake_simple, monkeypatch, simple, only_binary):
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "uvsdist",
+        {
+            "1.0": [
+                {
+                    "filename": "uvsdist-1.0-py3-none-any.whl",
+                    "requires_python": None,
+                }
+            ],
+            "2.0": [
+                {
+                    "filename": "uvsdist-2.0.tar.gz",
+                    "requires_python": None,
+                }
+            ],
+        },
+    )
+
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+
+    pkg = Package(
+        "uvsdist",
+        None,
+        spec=">=1",
+        uv_resolution=True,
+        only_binary=only_binary,
+    )
+
+    target = Target(3, 13, False, "linux-x86_64")
+
+    pypi.fill_all([pkg], python="3.13", **options)
+
+    assert pkg.version == "2.0"
+
+    (row,) = check([Source("uv", [pkg])], [target])
+
+    if only_binary:
+        assert pkg.error is not None
+        assert "uv pip install" in pkg.error
+        assert "2.0" in pkg.error
+        assert "only-binary" in pkg.error
+        assert row.results[target] is Status.UNKNOWN
+    else:
+        assert pkg.error is None
+        assert row.results[target] is Status.SOURCE
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_uv_exact_pin_preserves_missing_status(fake_pypi, fake_simple, monkeypatch, simple):
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "uvpin",
+        {
+            "2.0": [
+                {
+                    "filename": "uvpin-2.0-cp313-cp313-manylinux_2_17_x86_64.whl",
+                    "requires_python": None,
+                }
+            ],
+        },
+    )
+
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+    pkg = Package("uvpin", "2.0", uv_resolution=True)
+    targets = [
+        Target(3, 13, False, "linux-x86_64"),
+        Target(3, 13, False, "macos-x86_64"),
+    ]
+
+    pypi.fill_all([pkg], python="3.13", **options)
+    (row,) = check([Source("uv", [pkg])], targets)
+
+    assert pkg.error is None
+    assert row.results[targets[0]] is Status.WHEEL
+    assert row.results[targets[1]] is Status.MISSING
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_uv_range_refusal_is_scoped_to_python(fake_pypi, fake_simple, monkeypatch, simple):
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "uvmulti",
+        {
+            "1.0": [
+                {
+                    "filename": "uvmulti-1.0-py3-none-any.whl",
+                    "requires_python": None,
+                }
+            ],
+            "2.0": [
+                {
+                    "filename": "uvmulti-2.0-cp314-cp314-manylinux_2_17_x86_64.whl",
+                    "requires_python": ">=3.14",
+                }
+            ],
+        },
+    )
+
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+
+    pkg = Package("uvmulti", None, spec=">=1", uv_resolution=True)
+    targets = [
+        Target(3, 13, False, "macos-x86_64"),
+        Target(3, 14, False, "linux-x86_64"),
+        Target(3, 14, False, "macos-x86_64"),
+    ]
+
+    pypi.fill_all([pkg], pythons=("3.13", "3.14"), **options)
+    rows = check([Source("uv", [pkg])], targets)
+
+    assert len(rows) == 2
+    older = next(r for r in rows if r.package.version == "1.0")
+    newer = next(r for r in rows if r.package.version == "2.0")
+
+    assert older.package.error is None
+    assert older.results[targets[0]] is Status.WHEEL
+    assert older.results[targets[1]] is Status.NOT_NEEDED
+    assert older.results[targets[2]] is Status.NOT_NEEDED
+
+    assert newer.package.error is not None
+    assert "macos-x86_64" in newer.package.error
+    assert newer.results[targets[0]] is Status.NOT_NEEDED
+    assert newer.results[targets[1]] is Status.UNKNOWN
+    assert newer.results[targets[2]] is Status.UNKNOWN
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_uv_range_ignores_marker_excluded_targets(fake_pypi, fake_simple, monkeypatch, simple):
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "uvmarker",
+        {
+            "1.0": [
+                {
+                    "filename": "uvmarker-1.0-cp313-cp313-manylinux_2_17_x86_64.whl",
+                    "requires_python": None,
+                }
+            ],
+        },
+    )
+
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+
+    pkg = Package(
+        "uvmarker",
+        None,
+        spec=">=1",
+        uv_resolution=True,
+        markers=["sys_platform == 'linux'"],
+    )
+
+    targets = [
+        Target(3, 13, False, "linux-x86_64"),
+        Target(3, 13, False, "macos-x86_64"),
+    ]
+
+    pypi.fill_all([pkg], python="3.13", **options)
+    (row,) = check([Source("uv", [pkg])], targets)
+
+    assert pkg.error is None
+    assert row.results[targets[0]] is Status.WHEEL
+    assert row.results[targets[1]] is Status.NOT_NEEDED
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_uv_range_refusal_does_not_persist_across_checks(fake_pypi, fake_simple, monkeypatch, simple):
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "uvrecheck",
+        {
+            "1.0": [
+                {
+                    "filename": "uvrecheck-1.0-cp313-cp313-macosx_14_0_x86_64.whl",
+                    "requires_python": None,
+                }
+            ],
+            "2.0": [
+                {
+                    "filename": "uvrecheck-2.0-cp313-cp313-manylinux_2_17_x86_64.whl",
+                    "requires_python": None,
+                }
+            ],
+        },
+    )
+
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+
+    pkg = Package(
+        "uvrecheck",
+        None,
+        spec=">=1",
+        uv_resolution=True,
+    )
+
+    linux = Target(3, 13, False, "linux-x86_64")
+    macos = Target(3, 13, False, "macos-x86_64")
+
+    pypi.fill_all([pkg], python="3.13", **options)
+
+    assert pkg.error is None
+    assert pkg.version == "2.0"
+
+    source = Source("uv", [pkg])
+
+    # First check: the selected release is unavailable on macOS.
+    (first,) = check([source], [linux, macos])
+
+    assert pkg.error is not None
+    assert first.results[linux] is Status.UNKNOWN
+    assert first.results[macos] is Status.UNKNOWN
+
+    # Second check: only Linux is requested.
+    # An earlier refusal must not poison this result.
+    (second,) = check([source], [linux])
+
+    assert pkg.error is None
+    assert second.results[linux] is Status.WHEEL
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_uv_range_refuses_hash_constrained_selection(fake_pypi, fake_simple, monkeypatch, simple):
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "uvhashedrange",
+        {
+            "1.0": [
+                {
+                    "filename": "uvhashedrange-1.0-py3-none-any.whl",
+                    "requires_python": None,
+                    "digests": {"sha256": "1" * 64},
+                }
+            ],
+            "2.0": [
+                {
+                    "filename": "uvhashedrange-2.0-py3-none-any.whl",
+                    "requires_python": None,
+                    "digests": {"sha256": "2" * 64},
+                }
+            ],
+        },
+    )
+
+    pkg = Package(
+        "uvhashedrange",
+        None,
+        spec=">=1",
+        uv_resolution=True,
+        hashes=frozenset({"1" * 64}),
+    )
+
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+    pypi.fill_all([pkg], python="3.13", **options)
+
+    assert pkg.error is not None
+    assert "hash" in pkg.error.lower()
 
 
 def test_uv_range_requires_complete_release_list(monkeypatch):
