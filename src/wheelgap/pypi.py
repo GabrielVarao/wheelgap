@@ -1097,15 +1097,25 @@ def _fill_simple_data(pkg: Package, data: dict, python: str | None) -> Package:
         pkg.version, pkg.version_from_index = str(chosen), True
         pkg.files = [e["filename"] for e in live[chosen]]
         # The releases pip falls back to where the chosen one has no file for a target (#929): the others the range
-        # allows, counting only files whose Requires-Python admits `python`, as pip does when it falls back.
-        ranged = pkg.spec or pkg.prereleases is not None  # resolved per Python; a bare name is resolved once
+        # allows, counting only files whose Requires-Python admits `python`, as pip does when it falls back. On a uv
+        # line, by uv's Requires-Python rule (the upper bound ignored), and resolved per Python for a bare name too.
+        ranged = pkg.uv_resolution or pkg.spec or pkg.prereleases is not None  # else a bare name, resolved once
+
+        def fallback(e: dict) -> bool:
+            if _is_yanked(e):
+                return False
+            if not ranged:
+                return True
+            if pkg.uv_resolution:
+                return _uv_takes_python(e, python, "requires-python")
+            return _supports_python(e, python, "requires-python")
+
         others = {
             v: names
-            for v, es in live.items()
-            if v != chosen
-            and (names := [e["filename"] for e in es if not ranged or _supports_python(e, python, "requires-python")])
+            for v, es in grouped.items()
+            if v != chosen and (names := [e["filename"] for e in es if fallback(e)])
         }
-        keep_pre = pkg.prereleases is not False  # as in _other_matching_files
+        keep_pre = _fallback_prereleases(pkg.spec or "", pkg.prereleases, pkg.uv_resolution)
         pkg.older_files = (
             []
             if pkg.hashes
@@ -1135,6 +1145,14 @@ def _supports_python(entry: dict, python: str | None, key: str = "requires_pytho
         return SpecifierSet(requires).contains(f"{python}.99")
     except InvalidSpecifier:
         return True
+
+
+def _uv_takes_python(entry: dict, python: str | None, key: str = "requires_python") -> bool:
+    """uv's Requires-Python rule for a file: pip's, except that only the lower bound counts."""
+    if _supports_python(entry, python, key):
+        return True
+    requires = entry.get(key)
+    return python is not None and isinstance(requires, str) and uv_ignores_python_rejection(requires, python)
 
 
 def _requires_python_problem(requires: object) -> str | None:
@@ -1260,9 +1278,7 @@ def _uv_range_refusal(
                 metadata_problems[version] = problem
 
             pip_accepts = _supports_python(entry, python, python_key)
-            uv_accepts = pip_accepts or (
-                python is not None and isinstance(requires, str) and uv_ignores_python_rejection(requires, python)
-            )
+            uv_accepts = pip_accepts or _uv_takes_python(entry, python, python_key)
 
             if pip_accepts:
                 pip_files.append(entry)
@@ -1388,10 +1404,13 @@ def _other_matching_files(
     exclude_newer: datetime | None,
     prereleases: bool | None,
     chosen: str,
+    uv: bool = False,
 ) -> list[str] | None:
     """The live files (not yanked, uploaded before the cutoff, Requires-Python admitting `python`) of every release
     other than `chosen` that `spec` allows, as pip filters them: where `chosen` has no file for a target, pip installs
-    the newest of these that has one (#929). None without the release list, so nobody claims there's no fallback."""
+    the newest of these that has one (#929). None without the release list, so nobody claims there's no fallback.
+    With `uv`, as uv filters them: only the lower bound of Requires-Python counts, and pre-releases only when the
+    requirement names one."""
     releases = data.get("releases")
     if not isinstance(releases, dict):
         return None
@@ -1405,13 +1424,28 @@ def _other_matching_files(
             continue
         if text == chosen or not constraint.contains(version, prereleases=True):
             continue
-        live = [e for e in before_cutoff(files, exclude_newer) if not e.get("yanked") and _supports_python(e, python)]
+        takes = _uv_takes_python if uv else _supports_python
+        live = [e for e in before_cutoff(files, exclude_newer) if not e.get("yanked") and takes(e, python)]
         if live:
             usable[version] = [e["filename"] for e in live]
-    # pip decides on pre-releases among the candidates that fit the target, which this list can't know: keep them
-    # unless the requirement rules them out, since an extra one can only turn `missing` into `unknown`.
-    keep_pre = prereleases is not False
+    keep_pre = _fallback_prereleases(spec, prereleases, uv)
     return [f for v in constraint.filter(usable, prereleases=keep_pre) for f in usable[v]]
+
+
+def _fallback_prereleases(spec: str, prereleases: bool | None, uv: bool) -> bool:
+    """Whether a range's fallback releases include pre-releases. pip decides on pre-releases among the candidates that
+    fit the target, which the list can't know: keep them unless the requirement rules them out, since an extra one can
+    only turn `missing` into `unknown`. uv's default policy (if-necessary-or-explicit) only takes a pre-release when no
+    stable release matches or the requirement names one: without that, leave them out."""
+    if uv and prereleases is None:
+        for clause in SpecifierSet(spec):
+            try:
+                if Version(clause.version.removesuffix(".*")).is_prerelease:
+                    return True
+            except InvalidVersion:
+                continue
+        return False
+    return prereleases is not False
 
 
 def _in_spec(version: str, spec: str) -> bool:
@@ -1648,7 +1682,7 @@ def _fill_json_data(pkg: Package, data: dict, python: str | None, base: str) -> 
                 []
                 if pkg.hashes
                 else _other_matching_files(
-                    data, pkg.spec or "", python, pkg.exclude_newer, pkg.prereleases, pkg.version
+                    data, pkg.spec or "", python, pkg.exclude_newer, pkg.prereleases, pkg.version, pkg.uv_resolution
                 )
             )
             filtered = _filter_hashes(pkg, urls)
