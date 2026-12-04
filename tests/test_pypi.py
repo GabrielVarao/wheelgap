@@ -373,7 +373,7 @@ def test_uv_range_newest_without_a_file_is_unknown_per_target(fake_pypi, fake_si
     options = {"simple_index": "https://private.example/simple"} if simple else {}
     uv_pkg = Package("uvfiles", None, spec=">=1", uv_resolution=True)
     pip_pkg = Package("uvfiles", None, spec=">=1")
-    linux, macos, windows = (Target(3, 13, False, p) for p in ("linux-x86_64", "macos-x86_64", "windows-x86_64"))
+    linux, macos, windows = (Target(3, 13, False, p) for p in ("linux-x86_64", "macos-x86_64", "win-amd64"))
 
     pypi.fill_all([uv_pkg, pip_pkg], python="3.13", **options)
     assert uv_pkg.version == pip_pkg.version == "2.0"
