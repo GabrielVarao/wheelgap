@@ -564,6 +564,16 @@ The top-level `fix_summary` counts them: `{"gaps": 6, "upgrade": 4, "gap_wheel":
 "uv_may_fork": 0}`, where `none` counts only the gaps with no known fix and `gaps` is the sum of the other five. `gap_wheels` still
 lists every cell a gap wheel fills, the fallback ones too.
 
+The top-level `fix_commands` list groups official upgrade advice by input. Each entry includes `source`,
+`packages`, `targets`, `expect` (package, minimum version and affected target labels), `edits` (absolute `file`,
+the requirement `from` and `to`, as in `fix`'s `edits`, and `script`: whether it is in a script block), and the
+plain-text `advice`.
+When exact steps are known, `command` is an argument array, `cwd` is the absolute working directory,
+and `then` contains subsequent argument arrays (such as uv sync). Apply the edits first, verify the
+expected release on each affected target before subsequent steps, and rerun wheelgap. If the working
+directory, prerequisites or installer options are uncertain, there is a `reason` instead of a command.
+The list never supplies a gap-wheel installation command and never executes anything.
+
 With `--json --explain --fix`, each package also gets `gap_wheel`: an object keyed by target label (only the targets a
 gap wheel fills, so `{}` when none does) whose values have `wheel`, `url` and `sha256`, and `install` (the pip command)
 for inputs pip installs from as they are; a lockfile's entries have no `install`.
@@ -655,9 +665,11 @@ mapped to the reason, as in `{"agent_client_protocol-0.11.1-py3-none-any.whl": "
 `results` are still uv's. See [uv.lock](inputs.md#uvlock).
 
 A package that is `unknown` on a target for a reason other than a failed lookup gets `unknown_reasons`, with or
-without `--explain`: each such target mapped to why. For now that's a Poetry 1.x `poetry.lock` checked without a
-`pyproject.toml` that declares the project's dependencies, or one whose project requires the package there only under a
-marker or Python restriction wheelgap can't decide; see [poetry.lock](inputs.md#poetrylock).
+without `--explain`: each such target mapped to why. That's a version range or bare name whose newest release has no
+file there while an older release the range allows does, which pip falls back to (see
+[differences](differences.md#version-ranges)); a Poetry 1.x `poetry.lock` checked without a `pyproject.toml` that
+declares the project's dependencies; or one whose project requires the package there only under a marker or Python
+restriction wheelgap can't decide (see [poetry.lock](inputs.md#poetrylock)).
 
 If an input can't be read (a missing lockfile, an unknown target, a bad `[tool.wheelgap]` value), `--json` prints an
 error object on stdout instead of results, next to the usual `wheelgap: error:` line on stderr and exit code 2:
