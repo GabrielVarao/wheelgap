@@ -2788,8 +2788,9 @@ def _main(argv: list[str], project: Path | None = None) -> int:
                     if loose and not quiet:
                         noun = "package" if len(loose) == 1 else "packages"
                         listed = ", ".join(loose[:2]) + (", …" if len(loose) > 2 else "")
+                        installer = "uv pip install" if by_uv else "pip install"
                         print(
-                            f"wheelgap: note: {named.label}: RUN pip install names {len(loose)} unpinned {noun} "
+                            f"wheelgap: note: {named.label}: RUN {installer} names {len(loose)} unpinned {noun} "
                             f"({listed}), so the newest matching release was checked; pin them to check what "
                             "you install",
                             file=sys.stderr,

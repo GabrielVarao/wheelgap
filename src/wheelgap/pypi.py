@@ -37,6 +37,7 @@ from functools import partial
 from typing import IO
 from urllib.parse import quote, unquote, urlparse, urlsplit, urlunsplit
 
+from packaging import tags
 from packaging.specifiers import InvalidSpecifier, SpecifierSet
 from packaging.utils import (
     InvalidSdistFilename,
@@ -1121,6 +1122,62 @@ def _supports_python(entry: dict, python: str | None, key: str = "requires_pytho
         return True
 
 
+def _requires_python_problem(requires: object) -> str | None:
+    """Why uv's Requires-Python rule can't be applied to a file's metadata, or None. None (not declared) is fine."""
+    if requires is None:
+        return None
+    if not isinstance(requires, str):
+        return "invalid Requires-Python metadata"
+    try:
+        for clause in SpecifierSet(requires):
+            bound = Version(clause.version.removesuffix(".*"))
+            if clause.operator in {">", ">=", "==", "===", "~="} and (
+                bound.is_prerelease or bound.is_postrelease or bound.local is not None or bound.epoch
+            ):
+                return "unsupported Requires-Python lower bound"
+    except (InvalidSpecifier, InvalidVersion):
+        return "invalid Requires-Python metadata"
+    return None
+
+
+def _no_file_for_python(entries: list[dict], python: str | None, no_binary: bool, only_binary: bool) -> bool:
+    """Whether plainly no file of a release installs on CPython `python`, on any platform: every file is a wheel
+    whose tags name other Pythons (or, under --no-binary, isn't an sdist). False when it can't be told."""
+    if python is None:
+        return False
+    try:
+        major, minor = (int(part) for part in python.removesuffix("t").split(".")[:2])
+    except ValueError:
+        return False
+    interpreter = f"cp{major}{minor}"
+    # Either build of CPython: the default ABI or the free-threaded one.
+    abis = [interpreter + ("m" if (major, minor) < (3, 8) else ""), interpreter + "t"]
+    supported = {
+        (tag.interpreter, tag.abi)
+        for tag in (
+            *tags.cpython_tags((major, minor), abis, ["any"]),
+            *tags.compatible_tags((major, minor), interpreter, ["any"]),
+        )
+    }
+    for entry in entries:
+        filename = entry["filename"]
+        if filename.endswith(".whl"):
+            try:
+                wheel = parse_wheel_filename(filename)[3]
+            except InvalidWheelFilename:
+                return False
+            if not no_binary and any((tag.interpreter, tag.abi) in supported for tag in wheel):
+                return False
+            continue
+        try:
+            parse_sdist_filename(filename)
+        except (InvalidSdistFilename, InvalidVersion):
+            return False  # not a file this can read: maybe installable
+        if not only_binary:
+            return False
+    return True
+
+
 def _uv_range_refusal(
     pkg: Package,
     releases: object,
@@ -1152,6 +1209,9 @@ def _uv_range_refusal(
 
     pip_candidates: dict[Version, list[dict]] = {}
     uv_candidates: dict[Version, list[dict]] = {}
+    # Requires-Python metadata uv's rule can't be applied to, by release: it only matters for a release at or above
+    # pip's pick, which uv could take instead.
+    metadata_problems: dict[Version, str] = {}
     matching_prerelease = False
 
     for text, entries in releases.items():
@@ -1181,20 +1241,8 @@ def _uv_range_refusal(
 
         for entry in live:
             requires = entry.get(python_key)
-
-            if requires is not None:
-                if not isinstance(requires, str):
-                    return prefix + "invalid Requires-Python metadata"
-
-                try:
-                    python_spec = SpecifierSet(requires)
-                    for clause in python_spec:
-                        bound = Version(clause.version.removesuffix(".*"))
-                        if clause.operator in {">", ">=", "==", "===", "~="}:
-                            if bound.is_prerelease or bound.is_postrelease or bound.local is not None or bound.epoch:
-                                return prefix + "unsupported Requires-Python lower bound"
-                except (InvalidSpecifier, InvalidVersion):
-                    return prefix + "invalid Requires-Python metadata"
+            if version not in metadata_problems and (problem := _requires_python_problem(requires)):
+                metadata_problems[version] = problem
 
             pip_accepts = _supports_python(entry, python, python_key)
             uv_accepts = pip_accepts or (
@@ -1215,10 +1263,21 @@ def _uv_range_refusal(
         constraint.filter(pip_candidates, prereleases=pkg.prereleases),
         default=None,
     )
-    uv_selected = max(
-        constraint.filter(uv_candidates, prereleases=pkg.prereleases),
-        default=None,
-    )
+    for version in sorted(metadata_problems):
+        if pip_selected is None or version >= pip_selected:
+            return prefix + f"{metadata_problems[version]} for {version}"
+
+    # uv passes over a release with no file this Python can install (only wheels for other Pythons) and takes the
+    # next one, so such a release above pip's pick doesn't make the picks differ. pip's own pick is left to the
+    # file check.
+    uv_choices = sorted(constraint.filter(uv_candidates, prereleases=pkg.prereleases), reverse=True)
+    while (
+        uv_choices
+        and uv_choices[0] != pip_selected
+        and _no_file_for_python(uv_candidates[uv_choices[0]], python, pkg.no_binary, pkg.only_binary)
+    ):
+        uv_choices.pop(0)
+    uv_selected = uv_choices[0] if uv_choices else None
 
     if pip_selected != uv_selected:
         if uv_selected is not None:
@@ -1229,7 +1288,7 @@ def _uv_range_refusal(
             )
             return (
                 prefix
-                + f"Requires-Python: uv would install {pkg.name} {uv_selected}, "
+                + f"Requires-Python: uv may install {pkg.name} {uv_selected}, "
                 + f"whose Requires-Python leaves out {python}; {pip_answer}"
             )
         return prefix + (f"uv would find no matching release; pip would install {pip_selected}")

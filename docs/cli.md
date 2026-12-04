@@ -205,8 +205,8 @@ install -q`).
 | `--color auto` / `always` / `never` (or `=never`) | uv's only values: output alone |
 | `--keyring-provider disabled` / `subprocess` (or `=disabled`) | uv's only values: authentication alone, not which requirements are selected |
 | `--no-break-system-packages` | Taken with no value: uv's default, so it doesn't change what is installed; it may be combined with `--break-system-packages`, as uv allows: whichever of the two comes last counts, so either may then be given again (`--break-system-packages --no-break-system-packages --break-system-packages`). With `UV_BREAK_SYSTEM_PACKAGES` set (by `ENV`, `ARG` or on the `RUN`, to any value, `0` too), a line whose last of the two is `--no-break-system-packages` is an error, since uv exits on it |
-| `--no-editable` | Taken with no value: editable lines are refused here, so this is a no-op for the pinned requirements that are read |
-| `--no-editable-package NAME` (or `=NAME`) | uv's package names: editable lines are refused here, so this is a no-op for the pinned requirements that are read |
+| `--no-editable` | Taken with no value: editable lines are refused here, so this is a no-op for the requirements that are read |
+| `--no-editable-package NAME` (or `=NAME`) | uv's package names: editable lines are refused here, so this is a no-op for the requirements that are read |
 | `--refresh-package NAME` (or `=NAME`) | uv's package names: only that package's cached data is revalidated |
 | `--reinstall-package NAME` (or `=NAME`) | uv's package names: only that package is installed again |
 
@@ -467,18 +467,16 @@ line that put the version there last, and there is none when the earlier line's 
 can't see an upgrade made as a dependency of another package, by a project script or by a `COPY` in between, so it
 says "if it satisfies".
 
-**How the answer differs for uv.** The answer follows uv, not pip: uv checks only the
-lower bound of a release's `Requires-Python`, so a pin that pip refuses for an
-upper bound is checked as uv installs it, and the report says which packages
-that changes (`pip_refuses` in `--json`).
+**How the answer differs for uv.** The answer follows uv, not pip: uv checks only the lower bound of a release's
+`Requires-Python`, so a pin that pip refuses for an upper bound is checked as uv installs it, and the report says
+which packages that changes (`pip_refuses` in `--json`).
 
-Bare names and version ranges under `uv pip install --system` are also read.
-Wheelgap checks release selection conservatively and reports `unknown` when
-it cannot establish a reliable answer. This includes differences between
-pip's and uv's selected releases, explicitly requested or selected pre-releases,
-incomplete index metadata, hash-constrained ranges, and a selected release with no installable distribution for a checked target. Rather than reporting a misleading wheel
-gap, the result includes an explanation. Dependency resolution with `--deps`
-is still unsupported for uv installation lines.
+Bare names and version ranges under `uv pip install --system` are also read. wheelgap checks release selection
+conservatively and reports `unknown` when it cannot establish a reliable answer. This includes differences between
+pip's and uv's selected releases, explicitly requested or selected pre-releases, incomplete index metadata,
+hash-constrained ranges, and a selected release with no installable distribution for a checked target. Rather than
+reporting a misleading wheel gap, the result includes an explanation. Dependency resolution with `--deps` is still
+unsupported for uv installation lines.
 
 **What stays unknown, and is said in the notes:** the pip version the install lines run (a
 `pip install --upgrade pip` line is passed over; wheelgap answers for a current pip), and pip, setuptools and wheel

@@ -30,6 +30,14 @@ checks only the lower bound of `Requires-Python`, so with `--online` a file that
 bound, or for `==3.14.*`, `~=3.14.0` or `!=3.15.*` on Python 3.15, still counts, and the report says pip would refuse
 it (see [uv.lock](inputs.md#uvlock)).
 
+Under a `RUN uv pip install` line read with `--dockerfile-inputs`, a range or a bare name is answered by uv's rule as
+well as pip's, for each Python (a bare name resolves per Python there, as a range does). uv checks only the lower
+bound of `Requires-Python`, so it can take a newer release that pip skips for its upper bound, unless that release
+has no file for the Python at all (only wheels for other Pythons), which uv passes over too. Only a release both
+installers pick is checked. When the picks may differ, the requirement is refused and reported `unknown`, naming both
+releases; so is one whose specifier names a pre-release or whose pick is a pre-release, and one whose pick has a file
+without a `Requires-Python` field in the index response, which is refused rather than guessed.
+
 Distinct resolutions appear as separate rows in text, Markdown and JSON, each with its selected version and only
 that Python's eligible files. Targets using another resolution show `–` (`n/a` in JSON). Identical resolutions share
 a row; the same version can appear twice if its eligible files differ by Python. A Python with no matching release

@@ -24,7 +24,7 @@ from wheelgap.targets import Target
             "2.0",
             ">=1",
             {"requires_python": ">=3.8,<3.12"},
-            "uv would install uvrange 2.0",
+            "uv may install uvrange 2.0",
             None,
         ),
         (
@@ -135,7 +135,7 @@ def test_uv_range_metadata(fake_pypi, fake_simple, monkeypatch, simple, candidat
         assert uv_pkg.version is None
         assert uv_pkg.files is None
 
-        if reason == "uv would install uvrange 2.0":
+        if reason == "uv may install uvrange 2.0":
             assert "pip would install 1.0" in uv_pkg.error
             assert "Requires-Python" in uv_pkg.error
             assert "3.13" in uv_pkg.error
@@ -263,7 +263,7 @@ def test_uv_range_compares_release_selections(
     if expected_uv is None:
         assert uv_pkg.error is not None
         assert "Requires-Python" in uv_pkg.error
-        assert "uv would install uvcompare 2.0" in uv_pkg.error
+        assert "uv may install uvcompare 2.0" in uv_pkg.error
         assert "pip would install 1.0" in uv_pkg.error
         assert "3.13" in uv_pkg.error
         assert uv_pkg.version is None
@@ -272,6 +272,60 @@ def test_uv_range_compares_release_selections(
         assert uv_pkg.error is None
         assert uv_pkg.version == expected_uv
         assert uv_pkg.files == pip_pkg.files
+
+
+@pytest.mark.parametrize("simple", [False, True])
+@pytest.mark.parametrize("sdist", [False, True])
+def test_uv_range_passes_over_a_release_with_no_file_for_the_python(fake_pypi, fake_simple, monkeypatch, simple, sdist):
+    # uv ignores 2.0's upper bound on 3.13, but 2.0 only has cp312 wheels: uv can't install it and takes 1.0, as pip
+    # does. With an sdist uv could build 2.0, so the picks may differ.
+    newest = [{"filename": "uvskip-2.0-cp312-cp312-manylinux_2_17_x86_64.whl", "requires_python": "<3.13"}]
+    if sdist:
+        newest.append({"filename": "uvskip-2.0.tar.gz", "requires_python": "<3.13"})
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "uvskip",
+        {"1.0": [{"filename": "uvskip-1.0-py3-none-any.whl", "requires_python": None}], "2.0": newest},
+    )
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+    pip_pkg = Package("uvskip", None, spec=">=1")
+    uv_pkg = Package("uvskip", None, spec=">=1", uv_resolution=True)
+
+    pypi.fill_all([pip_pkg, uv_pkg], python="3.13", **options)
+
+    assert pip_pkg.error is None and pip_pkg.version == "1.0"
+    if sdist:
+        assert uv_pkg.error == (
+            "uv pip install: uvskip>=1: Requires-Python: uv may install uvskip 2.0, whose Requires-Python leaves out "
+            "3.13; pip would install 1.0"
+        )
+        assert uv_pkg.version is None
+    else:
+        assert uv_pkg.error is None
+        assert uv_pkg.version == "1.0"
+        assert uv_pkg.files == pip_pkg.files == ["uvskip-1.0-py3-none-any.whl"]
+
+
+@pytest.mark.parametrize("simple", [False, True])
+def test_uv_range_checks_metadata_only_from_pips_pick_up(fake_pypi, fake_simple, monkeypatch, simple):
+    # 1.0's Requires-Python doesn't parse, but both installers pick 2.0: it can't change the answer.
+    monkeypatch.setitem(
+        FAKE_INDEX,
+        "uvoldmeta",
+        {
+            "1.0": [{"filename": "uvoldmeta-1.0-py3-none-any.whl", "requires_python": ">=3.6.*"}],
+            "2.0": [{"filename": "uvoldmeta-2.0-py3-none-any.whl", "requires_python": ">=3.8"}],
+        },
+    )
+    options = {"simple_index": "https://private.example/simple"} if simple else {}
+    pip_pkg = Package("uvoldmeta", None, spec=">=1")
+    uv_pkg = Package("uvoldmeta", None, spec=">=1", uv_resolution=True)
+
+    pypi.fill_all([pip_pkg, uv_pkg], python="3.13", **options)
+
+    assert pip_pkg.error is None and uv_pkg.error is None
+    assert uv_pkg.version == pip_pkg.version == "2.0"
+    assert uv_pkg.files == pip_pkg.files == ["uvoldmeta-2.0-py3-none-any.whl"]
 
 
 @pytest.mark.parametrize("simple", [False, True])
@@ -661,7 +715,7 @@ def test_uv_range_requires_complete_release_list(monkeypatch):
                     "requires_python": 313,
                 }
             ],
-            "invalid Requires-Python metadata",
+            "invalid Requires-Python metadata for 2.0",
         ),
         (
             [
@@ -670,7 +724,7 @@ def test_uv_range_requires_complete_release_list(monkeypatch):
                     "requires_python": ">=3.13rc1",
                 }
             ],
-            "unsupported Requires-Python lower bound",
+            "unsupported Requires-Python lower bound for 2.0",
         ),
     ],
 )

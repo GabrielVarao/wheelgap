@@ -3735,7 +3735,7 @@ def test_cli_dockerfile_inputs_uv_range_end_to_end(
         assert package["results"] == {"linux-x86_64": "wheel"}
     else:
         assert package["results"] == {"linux-x86_64": "unknown"}
-        assert "uv would install uvclirange 2.0" in package["error"]
+        assert "uv may install uvclirange 2.0" in package["error"]
         assert "pip would install 1.0" in package["error"]
         assert "Requires-Python" in package["error"]
 
@@ -3772,6 +3772,11 @@ def test_cli_dockerfile_inputs_uv_bare_name_end_to_end(tmp_path, capsys, fake_py
     )
     captured = capsys.readouterr()
     assert code == 0, captured.err
+    # The unpinned-names note names the installer the line runs.
+    assert (
+        f"wheelgap: note: {path}:2: RUN uv pip install names 1 unpinned package (uvclinamed), so the newest "
+        "matching release was checked; pin them to check what you install\n"
+    ) in captured.err
 
     package = json.loads(captured.out)["packages"][0]
     assert package["name"] == "uvclinamed"

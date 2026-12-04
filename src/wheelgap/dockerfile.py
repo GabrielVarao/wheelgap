@@ -5536,7 +5536,7 @@ def _dockerfile_requirements(
             # requirement that only a constraint pins with == counts as pinned.
             unpinned = (
                 [p for p in parse_requirements(host, constraint_paths, hosts).packages if not p.version]
-                if (install.prefer_binary or uv) and not dependencies
+                if install.prefer_binary and not dependencies
                 else []
             )
             if install.prefer_binary and (dependencies or unpinned):
