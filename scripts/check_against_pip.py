@@ -351,10 +351,24 @@ UV_RANGES = (
 )
 
 
-def classify_uv_range(requirement: str, returncode: int, stdout: str, stderr: str) -> str:
-    """Read the one new install from uv's dry-run plan, never a line from a failed command."""
+def classify_uv_range(requirement: str, returncode: int, stdout: str, stderr: str) -> str | None:
+    """Read one install from uv's dry-run plan; None means a confirmed no-solution result."""
     if returncode != 0:
-        detail = next((line for line in stderr.splitlines() if line.startswith("error:")), "no diagnostic")
+        lines = stderr.splitlines()
+        errors = [line for line in lines if line.startswith("error:")]
+
+        # An explicit resolver refusal is not a failed accuracy check.
+        # Require a diagnostic cause so transport and unexpected failures
+        # are not mistaken for a genuine no-solution result.
+        if (
+            returncode == 1
+            and not stdout.strip()
+            and errors == ["error: No solution found when resolving dependencies"]
+            and any(line.lstrip().startswith("cause: Because ") for line in lines)
+        ):
+            return None
+
+        detail = next(iter(errors), "no diagnostic")
         raise ValueError(f"uv dry run failed (exit {returncode}): {detail}")
     changes = re.findall(r"^\s*[+~-] .+$", f"{stdout}\n{stderr}", re.MULTILINE)
     planned = re.fullmatch(r"\s*\+ ([\w.-]+)==(\S+)", changes[0]) if len(changes) == 1 else None
@@ -370,7 +384,7 @@ def classify_uv_range(requirement: str, returncode: int, stdout: str, stderr: st
     raise ValueError("uv dry run did not plan exactly one matching install")
 
 
-def run_uv_range(case: UvRange, directory: Path) -> str:
+def run_uv_range(case: UvRange, directory: Path) -> str | None:
     target = case.target
     platform = uv_platform(target)
     assert platform is not None
@@ -448,14 +462,32 @@ def check_uv_range(case: UvRange) -> dict[str, str | None]:
         reason = row["error"] or row.get("unknown_reasons", {}).get(case.platform)
         outcome.update(wheelgap_version=version, wheelgap_status=status, reason=reason)
         if status == "unknown":
-            if case.refusal and reason and case.refusal in reason:
-                outcome["result"] = "expected refusal"
+            if selected is None:
+                outcome["reason"] = reason or "wheelgap reported unknown while uv found no solution"
+            elif case.refusal and reason and case.refusal in reason:
+                agrees = True
+
+                if case.refusal == "Requires-Python:":
+                    # Verify the version named in the refusal.
+                    name = Requirement(case.requirement).name
+                    agrees = f"{name} {selected}" in reason
+
+                elif case.refusal == "newest matching release has no file for this target":
+                    # uv must actually select an older release.
+                    agrees = version is not None and Version(selected) < Version(version)
+
+                outcome["result"] = "expected refusal" if agrees else "disagree"
             else:
                 outcome["reason"] = reason or "wheelgap reported unknown without a reason"
+
         elif status in ("wheel", "source", "missing"):
-            outcome["result"] = (
-                "match" if status != "missing" and version and Version(version) == Version(selected) else "disagree"
+            agrees = (selected is None and status == "missing") or (
+                selected is not None
+                and status in ("wheel", "source")
+                and version is not None
+                and Version(version) == Version(selected)
             )
+            outcome["result"] = "match" if agrees else "disagree"
         else:
             raise ValueError(f"unexpected wheelgap status: {status}")
     except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as exc:
