@@ -745,7 +745,8 @@ def test_classify_uv_range_rejects_bad_plans(returncode, stdout, stderr):
             "0.20.1",
             None,
             "unknown",
-            "Requires-Python: uv may install sktime 0.20.1",
+            "Requires-Python: uv may install sktime 0.20.1, whose Requires-Python leaves out 3.13; "
+            "pip would install 0.20.0",
             "expected refusal",
             0,
         ),
@@ -754,7 +755,47 @@ def test_classify_uv_range_rejects_bad_plans(returncode, stdout, stderr):
             "0.20.1",
             None,
             "unknown",
-            "Requires-Python: uv may install sktime 0.20.0",
+            "Requires-Python: pip and uv select 0.20.1, but uv admits additional files for Python 3.13",
+            "expected refusal",
+            0,
+        ),
+        (
+            1,
+            "0.20.1",
+            None,
+            "unknown",
+            "Requires-Python: uv may install Sktime 0.20.1, whose Requires-Python leaves out 3.13; "
+            "pip would install 0.20.0",
+            "expected refusal",
+            0,
+        ),
+        # A version that merely starts with uv's pick is still a different release.
+        (
+            1,
+            "0.20.1",
+            None,
+            "unknown",
+            "Requires-Python: uv may install sktime 0.20.10, whose Requires-Python leaves out 3.13; "
+            "pip would install 0.20.0",
+            "disagree",
+            1,
+        ),
+        (
+            1,
+            "0.20.1",
+            None,
+            "unknown",
+            "Requires-Python: pip and uv select 0.20.0, but uv admits additional files for Python 3.13",
+            "disagree",
+            1,
+        ),
+        (
+            1,
+            "0.20.1",
+            None,
+            "unknown",
+            "Requires-Python: uv may install sktime 0.20.0, whose Requires-Python leaves out 3.13; "
+            "pip would install 0.20.0",
             "disagree",
             1,
         ),
@@ -846,8 +887,8 @@ def test_check_uv_range(case_index, selected, version, status, reason, expected,
 
 UV_RANGE_NO_SOLUTION = (
     "error: No solution found when resolving dependencies\n"
-    "  cause: Because fictional-pkg was not found in the package registry "
-    "and you require fictional-pkg>=9,<10, "
+    "  cause: Because fictional-pkg>=9,<10 has no wheels with a matching platform tag "
+    "(e.g., `manylinux_2_17_x86_64`) and you require fictional-pkg>=9,<10, "
     "we can conclude that your requirements are unsatisfiable.\n"
 )
 
@@ -862,6 +903,7 @@ def test_classify_uv_range_no_solution():
         ("missing", "match", 0),
         ("wheel", "disagree", 1),
         ("source", "disagree", 1),
+        ("unknown", "error", 2),
     ],
 )
 def test_check_uv_range_no_solution(status, expected, exit_code, monkeypatch):
@@ -891,6 +933,8 @@ def test_check_uv_range_no_solution(status, expected, exit_code, monkeypatch):
     assert result["result"] == expected
     assert result["uv_version"] is None
     assert result["wheelgap_status"] == status
+    if status == "unknown":
+        assert result["reason"].startswith("uv found no solution; wheelgap: ")
 
     out = io.StringIO()
     assert script.report_uv_ranges([result], out=out) == exit_code
@@ -918,6 +962,14 @@ def test_check_uv_range_no_solution(status, expected, exit_code, monkeypatch):
             1,
             " + fictional-pkg==9.2\n",
             UV_RANGE_NO_SOLUTION,
+        ),
+        # A 404 from the index is not a confirmed "no wheel".
+        (
+            1,
+            "",
+            "error: No solution found when resolving dependencies\n"
+            "  cause: Because fictional-pkg was not found in the package registry and you require "
+            "fictional-pkg>=9,<10, we can conclude that your requirements are unsatisfiable.\n",
         ),
     ],
 )

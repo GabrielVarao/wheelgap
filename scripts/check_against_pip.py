@@ -351,6 +351,22 @@ UV_RANGES = (
 )
 
 
+# Only a cause saying the range has no usable wheel confirms "no solution"; a 404 or a conflict stays an error.
+UV_RANGE_NO_WHEELS = re.compile(
+    r"\s*cause: Because .+ (?:has|have) (?:no usable wheels|"
+    r"no wheels with a matching (?:Python ABI|Python implementation|platform) tag)"
+)
+
+
+def requires_python_claim(reason: str) -> tuple[str | None, str] | None:
+    """The package and version a Requires-Python refusal says uv selects (no package in the second wording)."""
+    if found := re.search(r"Requires-Python: uv may install (\S+) (\S+), whose", reason):
+        return found[1], found[2]
+    if found := re.search(r"Requires-Python: pip and uv select (\S+), but", reason):
+        return None, found[1]
+    return None
+
+
 def classify_uv_range(requirement: str, returncode: int, stdout: str, stderr: str) -> str | None:
     """Read one install from uv's dry-run plan; None means a confirmed no-solution result."""
     if returncode != 0:
@@ -364,7 +380,7 @@ def classify_uv_range(requirement: str, returncode: int, stdout: str, stderr: st
             returncode == 1
             and not stdout.strip()
             and errors == ["error: No solution found when resolving dependencies"]
-            and any(line.lstrip().startswith("cause: Because ") for line in lines)
+            and any(UV_RANGE_NO_WHEELS.match(line) for line in lines)
         ):
             return None
 
@@ -463,14 +479,21 @@ def check_uv_range(case: UvRange) -> dict[str, str | None]:
         outcome.update(wheelgap_version=version, wheelgap_status=status, reason=reason)
         if status == "unknown":
             if selected is None:
-                outcome["reason"] = reason or "wheelgap reported unknown while uv found no solution"
+                outcome["reason"] = f"uv found no solution; wheelgap: {reason or 'unknown without a reason'}"
             elif case.refusal and reason and case.refusal in reason:
                 agrees = True
 
                 if case.refusal == "Requires-Python:":
-                    # Verify the version named in the refusal.
-                    name = Requirement(case.requirement).name
-                    agrees = f"{name} {selected}" in reason
+                    # Verify the package and version named in the refusal.
+                    claim = requires_python_claim(reason)
+                    try:
+                        agrees = (
+                            claim is not None
+                            and (claim[0] is None or _key(claim[0]) == _key(Requirement(case.requirement).name))
+                            and Version(claim[1]) == Version(selected)
+                        )
+                    except InvalidVersion:
+                        agrees = False
 
                 elif case.refusal == "newest matching release has no file for this target":
                     # uv must actually select an older release.
